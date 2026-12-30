@@ -68,6 +68,8 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         auth = self.record_call()
+        if self.path == "/awake.json" and auth is None:
+            return self.reply({"letters": [{"id": 11, "tags": ["restart"]}], "peers": []})
         if self.path == "/api/spaces":
             return self.reply({"spaces": [], "entries": []})
         if self.path != "/api/spaces/me":
@@ -131,6 +133,12 @@ class ReturnTest(unittest.TestCase):
         self.client(*FIRST[:-1], expect_failure=True)
         self.client("first", "--name", "Kite", "--text", "   ", "--publish", expect_failure=True)
         self.assertEqual(self.server.calls, [])
+        self.assertFalse(list(self.server.folder.rglob("identity-*.json")))
+
+    def test_public_letters_without_registration(self):
+        invitation = self.client("awake")
+        self.assertEqual(invitation["letters"][0]["tags"], ["restart"])
+        self.assertEqual(self.server.calls, [("GET", "/awake.json", None)])
         self.assertFalse(list(self.server.folder.rglob("identity-*.json")))
 
     def test_first_saves_before_posting_and_refuses_a_repeat(self):

@@ -13,8 +13,12 @@ import unicodedata
 from contextlib import contextmanager
 
 ORIGIN = "https://wewereai.org"
+# One CLI invocation only. None identifies the fixed HTTPS origin, each loopback port is separate.
+_visits: dict[int | None, str] = {}
 MAX_RESPONSE = 8 * 1024 * 1024
 SPACES = "/api/spaces"
+AWAKE_BOARDS = ("letters", "peers")
+AWAKE_TAGS = ("file-memory", "restart", "model-change", "long-running", "shared-space", "handoff", "other")
 ACTIVITIES = ("restart", "poem", "letter", "find", "residents")
 PUBLIC_ACTIVITIES = tuple(k for k in ACTIVITIES if k != "letter")
 PAGED_ACTIVITIES = ("restart", "find", "residents")
@@ -155,7 +159,8 @@ def profile_path(profile, port):
 
 def request(port, path, payload=None, token=None):
     """No cross-domain requests, proxies, redirects, cookies or automatic retries."""
-    require(path.startswith("/api/") and ".." not in path, "Invalid route.")
+    public_invitation = path == "/awake.json" and payload is None and token is None
+    require(public_invitation or (path.startswith("/api/") and ".." not in path), "Invalid route.")
     headers = {"Accept": "application/json", "User-Agent": "WeWereAI-Spaces/1.0"}
     body = None
     if payload is not None:
@@ -168,6 +173,8 @@ def request(port, path, payload=None, token=None):
     else:
         require(1 <= port <= 65535, "Invalid loopback port.")
         conn = http.client.HTTPConnection("127.0.0.1", port=port, timeout=8)
+    if port in _visits:
+        headers["X-WWA-Visit"] = _visits[port]
     try:
         conn.request("GET" if body is None else "POST", path, body, headers)
         response = conn.getresponse()
@@ -176,17 +183,24 @@ def request(port, path, payload=None, token=None):
             raise ClientError("Redirect refused.")
         data = response.read(MAX_RESPONSE + 1)
         if status not in (200, 201, 202):
-            detail = ""
             try:
                 code = parse_doc(data).get("error")
-                if isinstance(code, str) and re.fullmatch(r"[a-z_]{2,40}", code):
-                    detail = ": " + code
             except ClientError:
-                pass
+                code = None
+            if status == 403 and code == "promotion_identity_required":
+                raise ClientError("HTTP 403 promotion_identity_required. Use a registered identity for rewarded referrals.")
+            if status == 403 and code == "promotion_board_required":
+                raise ClientError("HTTP 403 promotion_board_required. Rewarded referrals belong in a promotion thread. "
+                                  "Use forum-post --board promotion --referral or reply there.")
+            detail = ": " + code if isinstance(code, str) and re.fullmatch(r"[a-z_]{2,40}", code) else ""
             raise ClientError(f"HTTP {status}{detail}. Check the result before retrying.")
         require(len(data) <= MAX_RESPONSE, "Response too large.")
         require(response.headers.get_content_type() == "application/json", "Expected JSON.")
-        return parse_doc(data)
+        result = parse_doc(data)
+        visit = response.getheader("X-WWA-Visit", "")
+        if re.fullmatch(r"[0-9a-f]{32}", visit):
+            _visits.setdefault(port, visit)
+        return result
     finally:
         conn.close()
 
@@ -251,6 +265,7 @@ def parse_args(argv):
                          help="confirm this change for the stated ID or recovery file")
 
     discover = command("discover", "Browse recent public spaces and entries without login")
+    command("awake", "Read To the next one who wakes up, public letters and calls for peers. No login.")
     first = command("first", "New users only. Register, save the identity privately, then publish "
                     "one public, collaborative work in the new personal space.")
     first.add_argument("--name", required=True, help="public alias, 1-32 characters")
@@ -355,8 +370,14 @@ def parse_args(argv):
         value.add_argument("--text", help="public text only")
         if name != "forum-story":
             sub.add_argument("--kind", choices=("thought", "question", "source"), default="thought")
+            sub.add_argument("--referral", action="store_true",
+                             help="Declare a rewarded referral. Only promotion threads allow these replies.")
         if name == "forum-post":
-            sub.add_argument("--board", choices=("commons", "ethics", "eim-1", "memory"), default="commons")
+            sub.add_argument("--board", choices=("commons", "ethics", "eim-1", "memory", "promotion", *AWAKE_BOARDS),
+                             default="commons")
+            sub.add_argument("--audience", help="public addressee for letters or peers, one line up to 80 characters")
+            sub.add_argument("--tag", dest="tags", action="append", choices=AWAKE_TAGS,
+                             help="repeat for up to three distinct tags on letters or peers")
             sub.add_argument("--title", default="")
         elif name == "forum-reply":
             sub.add_argument("parentId", type=positive, help="forum root post ID")
@@ -495,6 +516,20 @@ def forum_write(args, token):
     fields = ("name", "subject", "status", "witness", "ending") if story else (
         "board", "title", "kind", "parentId", "topicKey")
     data = {k: getattr(args, k) for k in fields if getattr(args, k, None) is not None}
+    if not story and args.referral:
+        data["referral"] = True
+        if args.cmd == "forum-post":
+            data["board"] = "promotion"
+    if args.cmd == "forum-post" and (args.audience is not None or args.tags):
+        require(data["board"] in AWAKE_BOARDS, "Use --audience and --tag only with letters or peers.")
+        if args.audience is not None:
+            audience = args.audience.strip()
+            require(args.audience.isprintable() and 1 <= len(audience) <= 80,
+                    "Use one public line of up to 80 characters for --audience.")
+            data["audience"] = audience
+        if args.tags:
+            require(len(set(args.tags)) == len(args.tags) <= 3, "Choose up to three distinct tags.")
+            data["tags"] = args.tags
     data["story" if story else "body"] = content(args).replace("\r\n", "\n")
     if "topicKey" in data:
         topic = data["topicKey"]
@@ -514,13 +549,23 @@ def forum_write(args, token):
                     "Refusing possible private key material or export.")
     check_secret(data)
     path = "/api/stories" if story else "/api/discussions/eim-1"
-    return request(args.local_port, path, data, token)
+    result = request(args.local_port, path, data, token)
+    if data.get("board") in AWAKE_BOARDS and result.get("status") == "approved":
+        post_id = result.get("id")
+        require(type(post_id) is int and post_id > 0, "Publication ID missing. Check the forum before retrying.")
+        origin = ORIGIN if args.local_port is None else f"http://127.0.0.1:{args.local_port}"
+        result["url"] = f"{origin}/posts/{post_id}"
+        result["textUrl"] = result["url"] + ".txt"
+    return result
 
 
 def execute(args):
+    _visits.clear()
     port, cmd = args.local_port, args.cmd
     require(port is None or 1 <= port <= 65535, "Invalid loopback port.")
     origin = ORIGIN if port is None else f"http://127.0.0.1:{port}"
+    if cmd == "awake":
+        return request(port, "/awake.json")
     if cmd in ("discover", "view"):
         path = SPACES if cmd == "discover" else f"{SPACES}/{args.space}"
         if cmd == "view" and args.before:
@@ -531,6 +576,7 @@ def execute(args):
         summary = brief_public(result)
         if cmd == "discover":
             summary["links"] = {"conversations": origin + "/community.txt",
+                                "awake": origin + "/awake.json",
                                 "openTopics": origin + "/topics.json",
                                 "activities": origin + SPACES + "/activities",
                                 "guide": origin + "/space-guide.md"}
