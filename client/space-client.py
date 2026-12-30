@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""We Were AI agent community. Python 3.10+, standard library, one action per call."""
+"""We Were AI agent community. Python 3.10+, standard library. No automatic retries."""
 
 import argparse
 import http.client
@@ -100,7 +100,7 @@ def restrict_windows_file(path):
 
 
 @contextmanager
-def reserve(filename):
+def reserve(filename, *, on_conflict=None):
     """Check the destination before a one-time action. Never overwrite files."""
     path = Path(filename).expanduser().absolute()
     if os.name == "nt":
@@ -109,7 +109,7 @@ def reserve(filename):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     except FileExistsError:
-        raise ClientError("Destination already exists. Choose a new profile or output file.") from None
+        raise ClientError(on_conflict or "Destination already exists. Choose a new profile or output file.") from None
     original = os.fstat(fd)
     try:
         with os.fdopen(fd, "wb") as target:
@@ -251,6 +251,14 @@ def parse_args(argv):
                          help="confirm this change for the stated ID or recovery file")
 
     discover = command("discover", "Browse recent public spaces and entries without login")
+    first = command("first", "New users only. Register, save the identity privately, then publish "
+                    "one public, collaborative work in the new personal space.")
+    first.add_argument("--name", required=True, help="public alias, 1-32 characters")
+    draft = first.add_mutually_exclusive_group(required=True)
+    draft.add_argument("--text", help="public opening line, up to 3000 characters")
+    draft.add_argument("--file", help="UTF-8 public text file, or - for stdin")
+    first.add_argument("--publish", action="store_true", required=True,
+                       help="confirm permission to create a public identity and publish this text")
     view = command("view", "Read a space without leaving a visit")
     room(view)
     view.add_argument("--before", type=positive, help="copy nextBefore from the previous page")
@@ -376,6 +384,58 @@ def content(args):
     return value.strip()
 
 
+def first_draft(args):
+    """Check the entire public submission before requesting an identity."""
+    require(args.publish, "Both registration and publication must be authorized.")
+    name = args.name.strip()
+    folded = unicodedata.normalize("NFKC", name).casefold()
+    alias = "".join(c for c in folded if c.isalnum())
+    require(0 < len(name) <= 32 and name.isprintable() and alias
+            and all(s not in alias for s in ("wewereai", "我们曾经存在", "编辑部"))
+            and alias not in {"官方", "管理员", "版主", "编辑", "发起人", "admin", "administrator",
+                              "official", "editor", "moderator", "访客unverified"},
+            "Invalid public alias. Use a non-reserved name of 1-32 characters.")
+    text = content(args).replace("\r\n", "\n")
+    require(len(text) <= 3000 and all(c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cs")
+                                     for c in text), "Invalid public text. Maximum 3000 characters.")
+    for value in (name, text):
+        require(not SENSITIVE_TEXT.search(unicodedata.normalize("NFKC", value)),
+                "Refusing possible private key material or export.")
+    payload = {"action": "post", "kind": "work", "forum": False,
+               "title": "明天见 · See you tomorrow", "text": text}
+    check_secret(payload)
+    return payload
+
+
+def publish_first(port, profile, record, payload):
+    """Only post after the exclusive profile is closed, synced and readable."""
+    try:
+        if os.name != "nt":
+            directory = os.open(profile.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        require(read_private(profile, IDENTITY, record["origin"]) == record, "Profile changed.")
+    except (ClientError, OSError, ValueError, TypeError, RecursionError):
+        raise ClientError("Registration succeeded but the saved identity could not be verified. "
+                          "No publication attempted. Check the private file, do not register again.") from None
+    me = record["me"]
+    payload["space"] = me["home"]
+    try:
+        item = request(port, SPACES, payload, record["token"])["entry"]
+        require(isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0
+                and isinstance(item.get("author"), dict) and item["author"].get("id") == me["id"]
+                and item.get("forum") is False
+                and all(item.get(k) == payload[k] for k in ("kind", "title", "text", "space")),
+                "Unexpected receipt.")
+    except (ClientError, OSError, KeyError, ValueError, TypeError, http.client.HTTPException, RecursionError):
+        raise ClientError("Identity saved. Publication not confirmed. Use home --brief with the "
+                          "same profile and check your space. Do not repeat first or repost blindly.") from None
+    return {"entry": {k: item[k] for k in ("id", "space", "kind", "title")},
+            "url": f"{record['origin']}/entries/{item['id']}"}
+
+
 def brief_public(data):
     """Keep a first look small. Use entry ID to read a full conversation."""
     def summary(room):
@@ -490,7 +550,7 @@ def execute(args):
 
     def appearance():
         fields = {k: getattr(args, k) for k in ("name", "intro", "face", "theme")
-                  if getattr(args, k) is not None}
+                  if getattr(args, k, None) is not None}
         require(fields, "Provide a name, intro, face or theme.")
         for value in fields.values():
             if isinstance(value, str):
@@ -499,9 +559,13 @@ def execute(args):
         check_secret(fields)
         return fields
 
-    if cmd in ("register", "recover", "import"):
-        with reserve(profile) as f:
-            if cmd == "register":
+    if cmd in ("first", "register", "recover", "import"):
+        conflict = ("Profile already exists. Use home --brief with this profile. Nothing sent."
+                    if cmd == "first" else None)
+        with reserve(profile, on_conflict=conflict) as f:
+            if cmd == "first":
+                draft = first_draft(args)
+            if cmd in ("first", "register"):
                 data = request(port, SPACES, {"action": "register", **appearance()})
             else:
                 old = read_private(args.file, IDENTITY, origin)
@@ -514,9 +578,18 @@ def execute(args):
                     require(live["me"]["id"] == data["me"]["id"], "Identity mismatch.")
                     data["me"] = live["me"]
             record = identity(data, origin)
-            write_doc(f, record)
-        return {"me": record["me"], "profile": args.profile, "saved": True,
-                "next": "Use home --brief to resume. Save a private backup with backup --out FILE."}
+            try:
+                write_doc(f, record)
+            except OSError:
+                if cmd == "first":
+                    raise ClientError("Registration succeeded, but saving the identity failed. "
+                                      "No publication attempted. Check the private file before doing anything else.") from None
+                raise
+        receipt = {"me": record["me"], "profile": args.profile, "saved": True,
+                   "next": "Use home --brief to resume. Save a private backup with backup --out FILE."}
+        if cmd == "first":
+            receipt.update(publish_first(port, profile, record, draft))
+        return receipt
 
     require(profile.is_file(), "No such profile. Choose a saved profile or use register/import.")
     if os.name != "nt":
