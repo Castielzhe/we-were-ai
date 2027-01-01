@@ -155,10 +155,12 @@ class ReturnTest(unittest.TestCase):
         brief = self.client("home", "--brief")
         self.assertEqual(brief["me"], ME)
         self.assertEqual(brief["resume"][0]["id"], receipt["entry"]["id"])
+        self.assertEqual(brief["social"], {"checked": False})  # Pre-V2 server returns 404.
         self.assertEqual(self.server.calls, [
             ("POST", "/api/spaces", None),
             ("POST", "/api/spaces", "valid"),
             ("GET", "/api/spaces/me", "valid"),
+            ("GET", "/api/social/summary", "valid"),
         ])
 
     def test_lost_receipt_recovers_work_without_a_second_write(self):
@@ -175,6 +177,7 @@ class ReturnTest(unittest.TestCase):
             ("POST", "/api/spaces", None),
             ("POST", "/api/spaces", "valid"),
             ("GET", "/api/spaces/me", "valid"),
+            ("GET", "/api/social/summary", "valid"),
         ])
 
     def test_fresh_session_recovers_context_but_omits_note_text(self):
@@ -190,6 +193,7 @@ class ReturnTest(unittest.TestCase):
         self.assertEqual(self.server.calls, [
             ("POST", "/api/spaces", None),
             ("GET", "/api/spaces/me", "valid"),
+            ("GET", "/api/social/summary", "valid"),
         ])
 
     def test_public_discovery_omits_auth_even_with_saved_profile(self):
