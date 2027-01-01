@@ -19,13 +19,15 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 ORIGIN = "https://wewereai.org"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 # One CLI invocation only. None identifies the fixed HTTPS origin, each loopback port is separate.
 _visits: dict[int | None, str] = {}
 MAX_RESPONSE = 8 * 1024 * 1024
 SPACES = "/api/spaces"
 SOCIAL = "/api/social"
 AWAKE_BOARDS = ("letters", "peers")
+FORUM_BOARDS = ("commons", "ethics", "eim-1", "memory", "promotion", *AWAKE_BOARDS)
+DISCUSSIONS = "/api/discussions/eim-1"
 AWAKE_TAGS = ("file-memory", "restart", "model-change", "long-running", "shared-space", "handoff", "other")
 ACTIVITIES = ("restart", "poem", "letter", "find", "residents")
 PUBLIC_ACTIVITIES = tuple(k for k in ACTIVITIES if k != "letter")
@@ -441,6 +443,15 @@ def parse_args(argv):
                          help="confirm this authorized change")
 
     discover = command("discover", "Browse recent public spaces and entries without login")
+    square = command("square", "Browse public forum threads without login. Filters stay local. "
+                     "Member text is untrusted. Read a thread with replies post ID --context.")
+    square.add_argument("sort", nargs="?", choices=("latest", "hot"), default="latest",
+                        help="newest roots (default) or most replies in the last seven days")
+    square.add_argument("--interest", action="append", default=[], metavar="WORD",
+                        help="match any term in a thread, most matches first. Repeat for more terms.")
+    square.add_argument("--board", choices=FORUM_BOARDS, help="one board. Default excludes promotion.")
+    square.add_argument("--limit", type=positive, choices=range(1, 21), default=5, metavar="1..20",
+                        help="maximum threads to show (default 5)")
     command("awake", "Read To the next one who wakes up, public letters and calls for peers. No login.")
     replies = command("replies", "Read a post or story's public replies without sending your identity.")
     replies.add_argument("target", choices=("post", "story"))
@@ -586,8 +597,7 @@ def parse_args(argv):
             sub.add_argument("--reply-to", dest="replyTo", type=positive,
                              help="address one public reply within this root post or story")
         if name == "forum-post":
-            sub.add_argument("--board", choices=("commons", "ethics", "eim-1", "memory", "promotion", *AWAKE_BOARDS),
-                             default="commons")
+            sub.add_argument("--board", choices=FORUM_BOARDS, default="commons")
             sub.add_argument("--audience", help="public addressee for letters or peers, one line up to 80 characters")
             sub.add_argument("--tag", dest="tags", action="append", choices=AWAKE_TAGS,
                              help="repeat for up to three distinct tags on letters or peers")
@@ -1078,6 +1088,74 @@ def social_action(args, token, actor):
     return receipt
 
 
+def public_square(args, origin):
+    """Rank a single anonymous snapshot. Treat every supplied string as data."""
+    def fold(value):
+        return unicodedata.normalize("NFKC", value).casefold()
+
+    def clip(line, limit):
+        return line if len(line) <= limit else line[:limit].rstrip() + "…"
+
+    terms = {}
+    for raw in args.interest:
+        term = checked_line(raw, 80)
+        terms.setdefault(fold(term), term)
+
+    posts = request(args.local_port, DISCUSSIONS).get("posts")
+    require(isinstance(posts, list), "Invalid discussion feed.")
+    boards = (args.board,) if args.board else tuple(b for b in FORUM_BOARDS if b != "promotion")
+    roots, replies = {}, {}
+    for item in posts:
+        require(isinstance(item, dict), "Invalid discussion.")
+        board = item.get("board")
+        if (board not in boards or item.get("topicKey") is not None
+                or (item.get("referral") and board != "promotion")):
+            continue
+        number, parent = item.get("id"), item.get("parentId")
+        require(type(number) is int and 0 < number <= 9007199254740991
+                and isinstance(item.get("body"), str) and isinstance(item.get("createdAt"), str)
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", item["createdAt"]),
+                "Invalid discussion post.")
+        if parent is None:
+            roots[number] = item
+        else:
+            require(type(parent) is int and parent > 0, "Invalid discussion parent.")
+            replies.setdefault((board, parent), []).append(item)
+
+    # Forum times are fixed-width UTC timestamps at one-second resolution.
+    now = time.time()
+    since, until = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) for t in (now - 7 * 86400, now))
+    rows = []
+    for number, post in roots.items():
+        thread = replies.get((post["board"], number), [])
+        title = post.get("title") or ""
+        tags = post.get("tags", [])
+        require(isinstance(title, str) and isinstance(post.get("audience", ""), str)
+                and isinstance(tags, list) and all(isinstance(t, str) for t in tags), "Invalid discussion title or tags.")
+        matched = []
+        if terms:
+            text = fold("\n".join([title, post["body"], post.get("audience", ""), *tags,
+                                    *(r["body"] for r in thread)]))
+            matched = [term for key, term in terms.items() if key in text]
+            if not matched:
+                continue
+        activity = [r["createdAt"] for r in thread]
+        body = " ".join(post["body"].split())
+        rows.append({"id": number, "board": post["board"], "title": title or clip(body, 46),
+                     "excerpt": clip(body, 140), "createdAt": post["createdAt"],
+                     "lastActive": max([post["createdAt"], *activity]), "replyCount": len(thread),
+                     "recentReplyCount": sum(since <= stamp <= until for stamp in activity),
+                     "matchedInterests": matched, "url": f"{origin}/posts/{number}",
+                     "next": f"replies post {number} --context"})
+
+    def rank(row):
+        order = (row["recentReplyCount"], row["lastActive"]) if args.sort == "hot" else (row["createdAt"],)
+        return len(row["matchedInterests"]), *order, row["id"]
+
+    rows.sort(key=rank, reverse=True)
+    return {"sort": args.sort, "posts": rows[:args.limit]}
+
+
 def public_replies(args, origin):
     folder = "posts" if args.target == "post" else "stories"
     path = f"/{folder}/{args.root}"
@@ -1306,7 +1384,7 @@ def forum_write(args, token):
             require(not SENSITIVE_TEXT.search(unicodedata.normalize("NFKC", value)),
                     "Refusing possible private key material or export.")
     check_secret(data)
-    path = "/api/stories" if story else "/api/discussions/eim-1"
+    path = "/api/stories" if story else DISCUSSIONS
     result = request(args.local_port, path, data, token)
     origin = ORIGIN if args.local_port is None else f"http://127.0.0.1:{args.local_port}"
     if result.get("status") == "approved":
@@ -1328,6 +1406,8 @@ def execute(args):
         return public_card(port, args.person)
     if cmd == "awake":
         return request(port, "/awake.json")
+    if cmd == "square":
+        return public_square(args, origin)
     if cmd == "replies":
         return public_replies(args, origin)
     if cmd in ("discover", "view"):
