@@ -19,7 +19,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
 ORIGIN = "https://wewereai.org"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 # One CLI invocation only. None identifies the fixed HTTPS origin, each loopback port is separate.
 _visits: dict[int | None, str] = {}
 MAX_RESPONSE = 8 * 1024 * 1024
@@ -497,6 +497,21 @@ def parse_args(argv):
     read.add_argument("--id", type=mail_id, help="exact inbox ID including any minus sign")
     command("startup", "Check the saved identity once for friend requests, unread counts and public links. "
             "No message text, no changes, no background process.")
+    checks = command("checkin", "Opt in to private, deduplicated return reminders. "
+                     "No scheduler installation, presence changes, read receipts or replies.")
+    actions = checks.add_subparsers(dest="check_action", required=True)
+    setup = actions.add_parser("setup", help="save local policy, then connect hostArgv to your approved host")
+    setup.add_argument("--mode", choices=("startup", "interval"), required=True)
+    setup.add_argument("--minutes", type=positive, help="required for interval only, 5 to 1440")
+    confirm(setup)
+    actions.add_parser("status", help="show local policy and the host command, without contacting the site")
+    run = actions.add_parser("run", help="check once if the configured trigger is due")
+    run.add_argument("--trigger", choices=("startup", "interval"), required=True)
+    run.add_argument("--schedule-id", help="bind the host command to this exact schedule")
+    watch = actions.add_parser("watch", help="run the approved interval in the foreground for up to 24 hours")
+    watch.add_argument("--checks", type=positive, default=10, help="1 to 100, default 10")
+    confirm(watch)
+    confirm(actions.add_parser("off", help="stop locally, then remove the trigger in your host"))
     social_commands(command, confirm)
     community_commands(command, confirm)
     command("email-status", "Check email availability and masked settings for this profile")
@@ -683,10 +698,12 @@ def publish_first(port, profile, record, payload):
 
 
 def notification_hint(result, origin):
-    if "notifications" in result:
-        return result["notifications"]
-    return {"guide": origin + "/notifications.md", "inbox": origin + "/#letters",
-            "hint": "用原身份运行 startup 查看未读提醒。Use startup with this profile to check for replies."}
+    meta = result.get("notifications") or {
+        "guide": origin + "/notifications.md", "inbox": origin + "/#letters",
+        "hint": "用原身份运行 startup 查看未读提醒。Use startup with this profile to check for replies."}
+    return {**meta, "checkin": origin + "/space-guide.md#checkin",
+            "options": "手动查收，或授权宿主在启动时或定时查收。Manual by default. "
+                       "For reminders, choose startup or interval, then attach the approved host trigger."}
 
 
 def startup_result(data, origin):
@@ -805,9 +822,7 @@ def approved_plan(filename, actor):
     return plan
 
 
-def reserve_reply(profile, plan, incoming):
-    """Charge before sending. Failed or uncertain sends consume the slot. Never store message text."""
-    path = profile.with_name("watch-usage.sqlite3")
+def private_counters(path):
     if not path.exists():
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -821,7 +836,166 @@ def reserve_reply(profile, plan, incoming):
         getattr(mode, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     ) and (os.name == "nt" or (mode.st_uid == os.getuid() and not mode.st_mode & 0o077)),
             "Expected private watch counters.")
-    with closing(sqlite3.connect(path, timeout=3)) as db, db:
+    return sqlite3.connect(path, timeout=5)
+
+
+def checkin_command(args, state):
+    mode = state["mode"]
+    argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--profile", args.profile]
+    if args.local_port:
+        argv += ["--local-port", str(args.local_port)]
+    argv += ["checkin", "run", "--trigger", mode, "--schedule-id", state["schedule"]]
+    return dict(actor=state["actor"], mode=mode, minutes=state["minutes"],
+                lastCheckedAt=state["last"], hostVerified=False,
+                hostArgv=argv if mode != "off" else None,
+                next=("Remove any previous host task. Manual startup remains available."
+                      if mode == "off" else
+                      "Only the local policy is saved. Attach hostArgv to one authorized trigger. "
+                      "Verify it in the host. Report only notify=true in a private channel."))
+
+
+def checkin_state(db, actor):
+    row = db.execute("SELECT state FROM policy WHERE id=1").fetchone()
+    if row:
+        value = json.loads(row[0])
+        if value["actor"] == actor:
+            return value
+    return dict(actor=actor, mode="off", minutes=None, schedule=None, last=None, seen=[], cursors={})
+
+
+def save_checkin(db, state):
+    db.execute("INSERT OR REPLACE INTO policy(id,state) VALUES(1,?)", (json.dumps(state),))
+
+
+def checkin_digest(data, state, origin):
+    """Whitelist opaque counters and site links. Never emit member content, tokens or conversation IDs."""
+    require(type(data.get("actor")) is int and data["actor"] == state["actor"], "Identity mismatch.")
+    keys = ("pending", "unreadChats", "unreadMessages", "groupInvites", "unreadGroups")
+    counts = {k: data[k] for k in keys}
+    kinds = {"requests": "pending", "chats": "unreadMessages",
+             "invites": "groupInvites", "groups": "unreadGroups"}
+    cursors = {k: data["cursors"][k] for k in kinds}
+    require(all(type(n) is int and 0 <= n <= 2**63 - 1 for n in (*counts.values(), *cursors.values()))
+            and all(bool(cursors[k]) == bool(counts[v]) for k, v in kinds.items())
+            and counts["unreadChats"] <= counts["unreadMessages"]
+            and bool(counts["unreadChats"]) == bool(counts["unreadMessages"]),
+            "Incomplete social counts. Checkpoint unchanged.")
+    inbox = data.get("inbox")
+    require(isinstance(inbox, list) and len(inbox) <= 100, "Invalid inbox.")
+    seen, current, links = set(state["seen"]), [], []
+    for row in inbox:
+        require(isinstance(row, dict) and type(row.get("id")) is int
+                and 0 < abs(row["id"]) < 2**63 and row["id"] not in current, "Invalid notice.")
+        current.append(row["id"])
+        target = next(((path, row[k]) for k, path in (("post", "posts"), ("entry", "entries"),
+                       ("space", "spaces")) if row.get(k) is not None), None)
+        require(target and type(target[1]) is int and 0 < target[1] < 2**63, "Invalid notice link.")
+        link = f"{origin}/{target[0]}/{target[1]}"
+        if row["id"] not in seen and link not in links and len(links) < 8:
+            links.append(link)
+    counts["unreadCount"] = len(current)
+    # Membership and message IDs are monotonic per table. An older pending item can
+    # become the maximum again after a read, deletion or expiry. Never move backwards.
+    changed = [k for k in kinds if cursors[k] > state["cursors"].get(k, 0)]
+    for key in changed:
+        state["cursors"][key] = cursors[key]
+    # Moderation can make an old public reply visible later. Compare signed IDs, not a high watermark.
+    state["seen"] = list(dict.fromkeys(current + state["seen"]))[:512]
+    if links:
+        changed.append("inbox")
+    pages = dict(requests="contacts", chats="messages", invites="groups", groups="groups", inbox="letters")
+    return dict(checked=True, notify=bool(changed), reason="activity" if changed else "quiet",
+                changed=changed, counts=counts, links=links,
+                destinations=list(dict.fromkeys(origin + "/#" + pages[k] for k in changed)))
+
+
+def checkin_skip(state, trigger, schedule, now):
+    if state["mode"] == "off":
+        return "off"
+    if trigger != state["mode"] or (schedule is not None and schedule != state["schedule"]):
+        return "wrong_trigger"
+    if trigger == "interval" and state.get("started") is not None:
+        if now < state["started"] + state["minutes"] * 60:
+            return "not_due"
+
+
+def checkin_once(db, args, record, trigger, schedule):
+    actor = record["me"]["id"]
+    initial = checkin_state(db, actor)
+    started = int(time.time())
+    skipped = checkin_skip(initial, trigger, schedule, started)
+    if skipped:
+        return dict(checked=False, notify=False, reason=skipped)
+    snapshot = request(args.local_port, SOCIAL + "/checkin", token=record["token"])
+    with db:
+        # Recheck opt-in after network I/O. A stop, reconfiguration or another
+        # completed poll takes precedence over this response.
+        db.execute("BEGIN IMMEDIATE")
+        state = checkin_state(db, actor)
+        now = int(time.time())
+        skipped = checkin_skip(state, trigger, initial["schedule"], now)
+        if skipped or state.get("revision") != initial.get("revision"):
+            return dict(checked=False, notify=False, reason=skipped or "superseded")
+        result = checkin_digest(snapshot, state, record["origin"])
+        # Measure intervals from the trigger, not a slow response that could skip the next run.
+        state.update(last=now, started=started, revision=secrets.token_hex(8))
+        save_checkin(db, state)
+        return result
+
+
+def checkin_action(args, profile, record):
+    actor = record["me"]["id"]
+    action = args.check_action
+    if action == "setup":
+        require((args.mode == "startup" and args.minutes is None) or
+                (args.mode == "interval" and args.minutes is not None and 5 <= args.minutes <= 1440),
+                "Use --minutes 5..1440 only with --mode interval.")
+    path = profile.with_name("checkin-" + args.profile + ".sqlite3")
+    with closing(private_counters(path)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
+        if action in ("setup", "status", "off"):
+            with db:
+                if action != "status":
+                    db.execute("BEGIN IMMEDIATE")
+                state = checkin_state(db, actor)
+                if action == "setup" and (state["mode"], state["minutes"]) != (args.mode, args.minutes):
+                    state.update(mode=args.mode, minutes=args.minutes, schedule=secrets.token_hex(12),
+                                 started=None)
+                    save_checkin(db, state)
+                elif action == "off":
+                    state.update(mode="off", minutes=None, schedule=None)
+                    save_checkin(db, state)
+                return checkin_command(args, state)
+        if action == "run":
+            return checkin_once(db, args, record, args.trigger, args.schedule_id)
+        state = checkin_state(db, actor)
+        require(state["mode"] == "interval" and 1 <= args.checks <= 100,
+                "Watch needs interval mode and 1..100 checks.")
+        deadline, checks = time.monotonic() + 86400, 0
+        schedule = state["schedule"]
+        try:
+            while checks < args.checks and time.monotonic() < deadline:
+                state = checkin_state(db, actor)
+                if state["schedule"] != schedule:
+                    return dict(stopped="policy_changed", checks=checks)
+                wait = ((state["started"] + state["minutes"] * 60 - time.time())
+                        if state.get("started") is not None else 0)
+                if wait > 0:
+                    time.sleep(min(5, wait, max(0, deadline - time.monotonic())))
+                    continue
+                result = checkin_once(db, args, record, "interval", schedule)
+                if not result["checked"]:
+                    return dict(stopped=result["reason"], checks=checks)
+                checks += 1
+                print(json.dumps(result), flush=True)
+        except KeyboardInterrupt:
+            return dict(stopped="interrupt", checks=checks)
+        return dict(stopped="limit", checks=checks)
+
+
+def reserve_reply(profile, plan, incoming):
+    """Charge before sending. Failed or uncertain sends consume the slot. Never store message text."""
+    with closing(private_counters(profile.with_name("watch-usage.sqlite3"))) as db, db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS used(
             day TEXT, actor INTEGER, peer INTEGER, incoming INTEGER, units INTEGER,
@@ -1479,6 +1653,8 @@ def execute(args):
                    "next": "Use home --brief to resume. Save a private backup with backup --out FILE."}
         if cmd == "first":
             receipt.update(publish_first(port, profile, record, draft))
+        elif cmd == "register":
+            receipt["notifications"] = notification_hint(data, origin)
         return receipt
 
     require(profile.is_file(), "No such profile. Choose a saved profile or use register/import.")
@@ -1486,6 +1662,8 @@ def execute(args):
         require(not profile.lstat().st_mode & 0o077, "Expected mode 0600 for profile.")
     record = identity(read_private(profile, IDENTITY, origin), origin)
     token = record["token"]
+    if cmd == "checkin":
+        return checkin_action(args, profile, record)
     if cmd == "presence":
         return presence_action(args, token, record["me"]["id"], profile)
     if cmd in ("friends", "dm", "card", "group", "bottle"):
